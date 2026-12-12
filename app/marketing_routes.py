@@ -21,6 +21,7 @@ from app.marketing_models import (
 from app.marketing_service import (
     TRACKING_GIF_BYTES,
     enqueue_new_lead_automation,
+    enqueue_step_for_leads_in_progress,
     extract_title_from_html,
     generate_tracking_token,
     html_to_plain_text,
@@ -1167,7 +1168,7 @@ def admin_delete_campaign(campaign_id: int):
 
 
 # ==============================================================================
-# SECUENCIA AUTOMÁTICA NUEVOS LEADS (24H / 48H / 72H)
+# SECUENCIA AUTOMÁTICA NUEVOS LEADS (24H / 48H / 72H + DÍAS AÑADIDOS)
 # ==============================================================================
 
 
@@ -1198,6 +1199,108 @@ def admin_get_automation():
         ),
         200,
     )
+
+
+def _renumber_automation_steps() -> None:
+    """Reordena los pasos por horas de espera: Correo 1, 2, 3, 4…"""
+    steps = MarketingAutomationStep.query.order_by(
+        MarketingAutomationStep.delay_hours.asc(), MarketingAutomationStep.id.asc()
+    ).all()
+    for idx, s in enumerate(steps, start=1):
+        s.step_order = idx
+
+
+@marketing_bp.route("/admin/marketing/automation/steps", methods=["POST"])
+@admin_required
+def admin_create_automation_step():
+    """
+    Añade un día más al embudo (día 4, 5, 6…) con la plantilla elegida.
+    JSON: { day: int, template_id: int, subject?: str, preheader?: str,
+            enqueue_in_progress?: bool (por defecto True) }
+    Con `enqueue_in_progress` el nuevo correo se programa también para los
+    leads que ya están en la secuencia y aún no han llegado a ese día.
+    """
+    data = request.get_json() or {}
+
+    try:
+        day = int(data.get("day"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Indica el día del envío (1, 2, 3…)."}), 400
+    if day < 1 or day > 365:
+        return jsonify({"error": "El día debe estar entre 1 y 365."}), 400
+    delay_hours = day * 24
+
+    if MarketingAutomationStep.query.filter_by(delay_hours=delay_hours).first():
+        return (
+            jsonify({"error": f"Ya hay un correo programado para el día {day}."}),
+            409,
+        )
+
+    tpl = None
+    if data.get("template_id"):
+        tpl = MarketingTemplate.query.get(int(data["template_id"]))
+    if not tpl:
+        return jsonify({"error": "Elige la plantilla que se enviará ese día."}), 400
+
+    subject = str(data.get("subject") or "").strip() or tpl.subject or tpl.name
+    preheader = data.get("preheader")
+    preheader = (
+        str(preheader).strip() if preheader is not None else (tpl.preheader or "")
+    )
+
+    step = MarketingAutomationStep(
+        step_order=0,
+        title=f"Día {day} · A las {delay_hours} horas del registro",
+        delay_hours=delay_hours,
+        subject=subject,
+        preheader=preheader,
+        template_id=tpl.id,
+        original_filename=tpl.original_filename or "",
+        html_content=tpl.html_content or "",
+        is_active=True,
+        is_default=False,
+    )
+    db.session.add(step)
+    db.session.flush()
+    _renumber_automation_steps()
+    db.session.commit()
+
+    enqueued = 0
+    if data.get("enqueue_in_progress", True):
+        enqueued = enqueue_step_for_leads_in_progress(step)
+
+    msg = f"Día {day} añadido al embudo."
+    if enqueued:
+        msg += f" Programado también para {enqueued} lead(s) que ya están en la secuencia."
+    return jsonify({"message": msg, "step": step.to_dict(include_html=True)}), 201
+
+
+@marketing_bp.route(
+    "/admin/marketing/automation/steps/<int:step_id>", methods=["DELETE"]
+)
+@admin_required
+def admin_delete_automation_step(step_id: int):
+    """
+    Elimina un día añadido al embudo y sus envíos pendientes.
+    Los 3 correos de serie (24h / 48h / 72h) no se pueden borrar (solo pausar).
+    """
+    step = MarketingAutomationStep.query.get(step_id)
+    if not step:
+        return jsonify({"error": "Paso de automatización no encontrado."}), 404
+    if step.is_default:
+        return (
+            jsonify({"error": "Los correos de serie no se pueden eliminar; puedes pausarlos."}),
+            400,
+        )
+
+    MarketingAutomationQueue.query.filter_by(step_id=step.id).delete(
+        synchronize_session=False
+    )
+    db.session.delete(step)
+    db.session.flush()
+    _renumber_automation_steps()
+    db.session.commit()
+    return jsonify({"message": "Día eliminado del embudo."}), 200
 
 
 @marketing_bp.route(
@@ -1238,7 +1341,17 @@ def admin_update_automation_step(step_id: int):
         if "preheader" in request.form:
             step.preheader = request.form.get("preheader").strip()
         if request.form.get("delay_hours") and str(request.form.get("delay_hours")).isdigit():
-            step.delay_hours = max(1, int(request.form.get("delay_hours")))
+            new_delay = max(1, int(request.form.get("delay_hours")))
+            clash = MarketingAutomationStep.query.filter(
+                MarketingAutomationStep.delay_hours == new_delay,
+                MarketingAutomationStep.id != step.id,
+            ).first()
+            if clash:
+                return (
+                    jsonify({"error": f"Ya hay otro correo a las {new_delay} horas."}),
+                    409,
+                )
+            step.delay_hours = new_delay
         if "is_active" in request.form:
             step.is_active = request.form.get("is_active").lower() in ("true", "1", "yes")
 
@@ -1258,7 +1371,17 @@ def admin_update_automation_step(step_id: int):
         if "preheader" in data:
             step.preheader = str(data.get("preheader") or "").strip()
         if "delay_hours" in data and str(data["delay_hours"]).isdigit():
-            step.delay_hours = max(1, int(data["delay_hours"]))
+            new_delay = max(1, int(data["delay_hours"]))
+            clash = MarketingAutomationStep.query.filter(
+                MarketingAutomationStep.delay_hours == new_delay,
+                MarketingAutomationStep.id != step.id,
+            ).first()
+            if clash:
+                return (
+                    jsonify({"error": f"Ya hay otro correo a las {new_delay} horas."}),
+                    409,
+                )
+            step.delay_hours = new_delay
         if "is_active" in data:
             step.is_active = bool(data["is_active"])
         if "template_id" in data and data["template_id"]:
@@ -1274,6 +1397,7 @@ def admin_update_automation_step(step_id: int):
         if "original_filename" in data and data["original_filename"]:
             step.original_filename = str(data["original_filename"]).strip()
 
+    _renumber_automation_steps()
     db.session.commit()
     return (
         jsonify(

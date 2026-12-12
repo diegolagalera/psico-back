@@ -148,6 +148,9 @@ def ensure_schema_columns_via_sqlalchemy() -> bool:
             "marketing_automation_queue": [
                 ("processing_started_at", "DATETIME NULL"),
             ],
+            "marketing_automation_steps": [
+                ("is_default", "TINYINT(1) NOT NULL DEFAULT 0"),
+            ],
             "system_config": [
                 ("s3_enabled", "TINYINT(1) NOT NULL DEFAULT 0"),
                 ("s3_provider", "VARCHAR(50) DEFAULT 'cloudflare_r2'"),
@@ -763,6 +766,13 @@ def create_app() -> Flask:
             print(
                 f"[AVISO SQLAlchemy] Revisa que MySQL 8.0 esté en ejecución con la BD '{Config.DB_NAME}': {exc}"
             )
+        try:
+            # Carga los correos de contenido_emails/*.md (solo la primera vez)
+            from app.email_sequences_import import auto_import_on_startup
+
+            auto_import_on_startup()
+        except Exception as exc:
+            print(f"[AVISO EMAILS] {exc}")
 
     try:
         start_marketing_scheduler(app)

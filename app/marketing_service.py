@@ -265,12 +265,8 @@ def prepare_tracked_email_html(
         and "marketing/unsubscribe/" not in final_html
     ):
         extras_before_body_end += f"""
-        <div style="text-align:center;padding:12px 15px 24px 15px;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:12px;color:#8C8E87;background-color:#F4F1EA;">
-          <p style="margin:0;">
-            Si prefieres dejar de recibir estos correos, puedes
-            <a href="{unsubscribe_url}" style="color:#6B8068;text-decoration:underline;" target="_blank">darte de baja aquí</a>.
-          </p>
-        </div>
+        <p><small>Si prefieres dejar de recibir estos correos, puedes
+        <a href="{unsubscribe_url}" target="_blank">darte de baja aquí</a>.</small></p>
         """
 
     if tracking_pixel_url:
@@ -507,6 +503,7 @@ def seed_marketing_defaults() -> None:
 
     existing_steps = MarketingAutomationStep.query.count()
     if existing_steps > 0:
+        _mark_legacy_default_steps()
         return
 
     for spec in default_specs:
@@ -553,10 +550,112 @@ def seed_marketing_defaults() -> None:
             original_filename=spec["filename"],
             html_content=html_raw,
             is_active=True,
+            is_default=True,
         )
         db.session.add(step)
 
     db.session.commit()
+
+
+def _mark_legacy_default_steps() -> None:
+    """
+    Bases de datos anteriores a los días dinámicos: sus pasos se crearon sin
+    `is_default`. Se marcan como de serie los 3 primeros por orden, para que
+    no se puedan borrar desde el panel.
+    """
+    try:
+        if MarketingAutomationStep.query.filter_by(is_default=True).count() > 0:
+            return
+        legacy = (
+            MarketingAutomationStep.query.order_by(
+                MarketingAutomationStep.step_order.asc(),
+                MarketingAutomationStep.id.asc(),
+            )
+            .limit(3)
+            .all()
+        )
+        for step in legacy:
+            step.is_default = True
+        if legacy:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+
+
+def enqueue_step_for_leads_in_progress(
+    step: MarketingAutomationStep,
+    api_base_url: str | None = None,
+) -> int:
+    """
+    Al añadir un día nuevo al embudo, lo programa también para los leads que ya
+    están dentro de la secuencia y a los que aún no les ha llegado ese momento.
+    La hora se calcula desde su registro (envío programado - horas de espera),
+    así el correo del día N llega N días después de que dejaran su email.
+    Los leads cuyo día N ya pasó no lo reciben (no se envían correos atrasados).
+    """
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    delay_h = max(1, int(step.delay_hours or 24))
+    resolved_base = resolve_api_base_url(api_base_url)
+
+    # Momento de registro de cada email, deducido de su primer envío programado
+    # Solo las columnas necesarias (sin cargar el HTML del paso en cada fila)
+    rows = db.session.query(
+        MarketingAutomationQueue.step_id,
+        MarketingAutomationQueue.email,
+        MarketingAutomationQueue.scheduled_for,
+        MarketingAutomationQueue.delay_hours,
+        MarketingAutomationQueue.lead_id,
+        MarketingAutomationQueue.name,
+        MarketingAutomationQueue.resource_title,
+        MarketingAutomationQueue.api_base_url,
+    ).all()
+    registered_at: dict[str, tuple[datetime, object]] = {}
+    for row in rows:
+        if row.step_id == step.id or not row.scheduled_for:
+            continue
+        base = row.scheduled_for - timedelta(hours=int(row.delay_hours or 24))
+        current = registered_at.get(row.email)
+        if current is None or base < current[0]:
+            registered_at[row.email] = (base, row)
+
+    already = {
+        r.email
+        for r in db.session.query(MarketingAutomationQueue.email)
+        .filter(MarketingAutomationQueue.step_id == step.id)
+        .all()
+    }
+    unsubscribed = {
+        l.email.strip().lower()
+        for l in MarketingLead.query.filter_by(consent_marketing=False).all()
+        if l.email
+    }
+
+    enqueued = 0
+    for email, (base, ref) in registered_at.items():
+        if email in already or email in unsubscribed:
+            continue
+        scheduled_for = base + timedelta(hours=delay_h)
+        if scheduled_for <= now_naive:
+            continue
+        db.session.add(
+            MarketingAutomationQueue(
+                step_id=step.id,
+                lead_id=ref.lead_id,
+                email=email,
+                name=ref.name or "",
+                resource_title=ref.resource_title or "Recurso Gratuito",
+                delay_hours=delay_h,
+                scheduled_for=scheduled_for,
+                status="pending",
+                tracking_token=generate_tracking_token(),
+                api_base_url=ref.api_base_url or resolved_base,
+            )
+        )
+        enqueued += 1
+
+    if enqueued:
+        db.session.commit()
+    return enqueued
 
 
 def enqueue_new_lead_automation(

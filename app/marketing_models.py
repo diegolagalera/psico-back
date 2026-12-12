@@ -315,6 +315,9 @@ class MarketingAutomationStep(db.Model):
     original_filename = db.Column(db.String(255), nullable=True, default="")
     html_content = db.Column(db.Text(length=16777215), nullable=False, default="")
     is_active = db.Column(db.Boolean, nullable=False, default=True)
+    # Los 3 correos de serie (24h / 48h / 72h) no se pueden borrar; los días
+    # añadidos después desde el panel sí.
+    is_default = db.Column(db.Boolean, nullable=False, default=False)
 
     total_sent = db.Column(db.Integer, nullable=False, default=0)
     total_opened = db.Column(db.Integer, nullable=False, default=0)
@@ -345,6 +348,7 @@ class MarketingAutomationStep(db.Model):
             "template_id": self.template_id,
             "original_filename": self.original_filename or "",
             "is_active": bool(self.is_active),
+            "is_default": bool(self.is_default),
             "total_sent": sent,
             "total_opened": opened,
             "open_rate": open_rate,
