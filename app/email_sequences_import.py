@@ -231,25 +231,115 @@ def _renumber_steps() -> None:
         s.step_order = idx
 
 
-def _acquire_lock() -> bool:
-    """Evita que los 2 workers de gunicorn importen a la vez (solo MySQL)."""
-    if db.engine.dialect.name != "mysql":
-        return True
-    from sqlalchemy import text
+class _ImportLock:
+    """
+    Bloqueo entre los procesos de gunicorn (solo MySQL).
+    Usa una conexión propia que se mantiene abierta hasta soltarlo: GET_LOCK
+    pertenece a la conexión, y la de la sesión vuelve al pool en cada commit.
+    """
 
-    got = db.session.execute(text("SELECT GET_LOCK('vat_email_sequences', 60)")).scalar()
-    return bool(got)
+    def __init__(self):
+        self.conn = None
+
+    def __enter__(self) -> bool:
+        if db.engine.dialect.name != "mysql":
+            return True
+        from sqlalchemy import text
+
+        self.conn = db.engine.connect()
+        got = self.conn.execute(text("SELECT GET_LOCK('vat_email_sequences', 120)")).scalar()
+        # Cerrar la transacción abierta de la sesión: en MySQL (REPEATABLE READ)
+        # seguiría viendo la foto de antes y no notaría lo que importó el otro proceso.
+        db.session.rollback()
+        return bool(got)
+
+    def __exit__(self, *exc):
+        if self.conn is not None:
+            from sqlalchemy import text
+
+            try:
+                self.conn.execute(text("SELECT RELEASE_LOCK('vat_email_sequences')"))
+            except Exception:
+                pass
+            self.conn.close()
+        return False
 
 
-def _release_lock() -> None:
-    if db.engine.dialect.name != "mysql":
-        return
-    from sqlalchemy import text
+_GENERATED_PREFIXES = ("secuencia-leads-", "newsletter-semana-")
 
-    try:
-        db.session.execute(text("SELECT RELEASE_LOCK('vat_email_sequences')"))
-    except Exception:
-        pass
+
+def repair_duplicates() -> dict:
+    """
+    Quita plantillas y días del embudo duplicados (p. ej. si dos procesos
+    importaron a la vez) sin perder historial:
+    - Plantillas generadas con el mismo archivo → se queda la más antigua.
+    - Días con las mismas horas → se queda el de serie o el más antiguo; sus
+      envíos se pasan al que queda y los repetidos para la misma persona se borran
+      (si uno ya se había enviado, se conserva ese).
+    """
+    from app.marketing_models import MarketingAutomationQueue, MarketingCampaign
+
+    fixed = {"templates_removed": 0, "steps_removed": 0, "queue_removed": 0, "queue_moved": 0}
+
+    # --- Plantillas ---
+    by_file: dict[str, list[MarketingTemplate]] = {}
+    for tpl in MarketingTemplate.query.order_by(MarketingTemplate.id.asc()).all():
+        name = tpl.original_filename or ""
+        if name.startswith(_GENERATED_PREFIXES):
+            by_file.setdefault(name, []).append(tpl)
+    for tpls in by_file.values():
+        keep, dupes = tpls[0], tpls[1:]
+        for dup in dupes:
+            MarketingAutomationStep.query.filter_by(template_id=dup.id).update(
+                {"template_id": keep.id}, synchronize_session=False
+            )
+            MarketingCampaign.query.filter_by(template_id=dup.id).update(
+                {"template_id": keep.id}, synchronize_session=False
+            )
+            db.session.delete(dup)
+            fixed["templates_removed"] += 1
+
+    # --- Días del embudo ---
+    by_hours: dict[int, list[MarketingAutomationStep]] = {}
+    for st in MarketingAutomationStep.query.order_by(MarketingAutomationStep.id.asc()).all():
+        by_hours.setdefault(int(st.delay_hours or 0), []).append(st)
+    done_states = ("sent",)
+    for steps in by_hours.values():
+        if len(steps) < 2:
+            continue
+        steps.sort(key=lambda s: (0 if s.is_default else 1, s.id))
+        keep, dupes = steps[0], steps[1:]
+        kept_rows = {
+            r.email: r for r in MarketingAutomationQueue.query.filter_by(step_id=keep.id).all()
+        }
+        for dup in dupes:
+            for row in MarketingAutomationQueue.query.filter_by(step_id=dup.id).all():
+                existing = kept_rows.get(row.email)
+                if existing is None:
+                    row.step_id = keep.id
+                    kept_rows[row.email] = row
+                    fixed["queue_moved"] += 1
+                elif row.status in done_states and existing.status not in done_states:
+                    db.session.delete(existing)
+                    db.session.flush()
+                    row.step_id = keep.id
+                    kept_rows[row.email] = row
+                    fixed["queue_moved"] += 1
+                    fixed["queue_removed"] += 1
+                else:
+                    db.session.delete(row)
+                    fixed["queue_removed"] += 1
+            db.session.flush()
+            keep.total_sent = int(keep.total_sent or 0) + int(dup.total_sent or 0)
+            keep.total_opened = int(keep.total_opened or 0) + int(dup.total_opened or 0)
+            db.session.delete(dup)
+            fixed["steps_removed"] += 1
+
+    if fixed["templates_removed"] or fixed["steps_removed"]:
+        db.session.flush()
+        _renumber_steps()
+        db.session.commit()
+    return fixed
 
 
 def sync_email_sequences(
@@ -265,8 +355,6 @@ def sync_email_sequences(
     Las newsletters siempre se guardan en la biblioteca; con `newsletter_in_funnel`
     además se colocan en el embudo.
     """
-    from app.marketing_service import enqueue_step_for_leads_in_progress
-
     summary = {"status": "skipped", "templates": 0, "steps_created": 0,
                "steps_updated": 0, "leads_scheduled": 0}
 
@@ -274,65 +362,72 @@ def sync_email_sequences(
         summary["status"] = "no_files"
         return summary
 
-    if not _acquire_lock():
-        return summary
-    try:
-        if not force and MarketingTemplate.query.filter_by(original_filename=_IMPORT_MARKER).first():
+    with _ImportLock() as locked:
+        if not locked:
             return summary
+        try:
+            repaired = repair_duplicates()
+            if repaired["templates_removed"] or repaired["steps_removed"]:
+                summary["repaired"] = repaired
+            if not force and MarketingTemplate.query.filter_by(original_filename=_IMPORT_MARKER).first():
+                return summary
+            return _do_import(summary, newsletter_in_funnel, content_dir)
+        except Exception:
+            db.session.rollback()
+            raise
 
-        emails = load_all_emails(content_dir, include_newsletter=True)
-        new_steps: list[MarketingAutomationStep] = []
 
-        for email in emails:
-            html_body = build_email_html(email)
+def _do_import(summary: dict, newsletter_in_funnel: bool, content_dir: str) -> dict:
+    from app.marketing_service import enqueue_step_for_leads_in_progress
 
-            tpl = MarketingTemplate.query.filter_by(original_filename=email.filename).first()
-            if not tpl:
-                tpl = MarketingTemplate(original_filename=email.filename)
-                db.session.add(tpl)
-            tpl.name = email.template_name
-            tpl.subject = email.subject
-            tpl.preheader = email.preheader
-            tpl.category = "automation"
-            tpl.html_content = html_body
-            db.session.flush()
-            summary["templates"] += 1
+    emails = load_all_emails(content_dir, include_newsletter=True)
+    new_steps: list[MarketingAutomationStep] = []
 
-            if email.kind == "newsletter" and not newsletter_in_funnel:
-                continue
+    for email in emails:
+        html_body = build_email_html(email)
 
-            delay_hours = email.funnel_day * 24
-            step = MarketingAutomationStep.query.filter_by(delay_hours=delay_hours).first()
-            if step:
-                summary["steps_updated"] += 1
-            else:
-                step = MarketingAutomationStep(
-                    delay_hours=delay_hours, step_order=0, is_active=True, is_default=False
-                )
-                db.session.add(step)
-                new_steps.append(step)
-                summary["steps_created"] += 1
-            step.title = email.step_title
-            step.subject = email.subject
-            step.preheader = email.preheader
-            step.template_id = tpl.id
-            step.original_filename = email.filename
-            step.html_content = html_body
+        tpl = MarketingTemplate.query.filter_by(original_filename=email.filename).first()
+        if not tpl:
+            tpl = MarketingTemplate(original_filename=email.filename)
+            db.session.add(tpl)
+        tpl.name = email.template_name
+        tpl.subject = email.subject
+        tpl.preheader = email.preheader
+        tpl.category = "automation"
+        tpl.html_content = html_body
+        db.session.flush()
+        summary["templates"] += 1
 
-        _renumber_steps()
-        db.session.commit()
+        if email.kind == "newsletter" and not newsletter_in_funnel:
+            continue
 
-        # Los días nuevos también llegan a quien ya está dentro de la secuencia
-        for step in new_steps:
-            summary["leads_scheduled"] += enqueue_step_for_leads_in_progress(step)
+        delay_hours = email.funnel_day * 24
+        step = MarketingAutomationStep.query.filter_by(delay_hours=delay_hours).first()
+        if step:
+            summary["steps_updated"] += 1
+        else:
+            step = MarketingAutomationStep(
+                delay_hours=delay_hours, step_order=0, is_active=True, is_default=False
+            )
+            db.session.add(step)
+            new_steps.append(step)
+            summary["steps_created"] += 1
+        step.title = email.step_title
+        step.subject = email.subject
+        step.preheader = email.preheader
+        step.template_id = tpl.id
+        step.original_filename = email.filename
+        step.html_content = html_body
 
-        summary["status"] = "imported"
-        return summary
-    except Exception:
-        db.session.rollback()
-        raise
-    finally:
-        _release_lock()
+    _renumber_steps()
+    db.session.commit()
+
+    # Los días nuevos también llegan a quien ya está dentro de la secuencia
+    for step in new_steps:
+        summary["leads_scheduled"] += enqueue_step_for_leads_in_progress(step)
+
+    summary["status"] = "imported"
+    return summary
 
 
 def auto_import_on_startup() -> None:
@@ -342,6 +437,8 @@ def auto_import_on_startup() -> None:
     in_funnel = os.getenv("EMAIL_NEWSLETTER_IN_FUNNEL", "true").lower() not in ("false", "0", "no")
     try:
         result = sync_email_sequences(force=False, newsletter_in_funnel=in_funnel)
+        if result.get("repaired"):
+            print(f"[EMAILS] Duplicados corregidos: {result['repaired']}")
         if result["status"] == "imported":
             print(
                 f"[EMAILS] Secuencias importadas: {result['templates']} plantillas, "

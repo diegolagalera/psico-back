@@ -38,6 +38,29 @@ from app.marketing_service import (
 marketing_bp = Blueprint("marketing", __name__)
 
 
+def _automation_queue_for_panel() -> list:
+    """
+    Envíos para la tabla «Seguimiento»: el historial más reciente (enviados,
+    fallidos, cancelados) más los próximos pendientes. Antes se cogían los 200
+    con fecha más lejana y los envíos programados a meses vista tapaban el historial.
+    """
+    history = (
+        MarketingAutomationQueue.query.filter(MarketingAutomationQueue.status != "pending")
+        .order_by(MarketingAutomationQueue.scheduled_for.desc())
+        .limit(300)
+        .all()
+    )
+    upcoming = (
+        MarketingAutomationQueue.query.filter(MarketingAutomationQueue.status == "pending")
+        .order_by(MarketingAutomationQueue.scheduled_for.asc())
+        .limit(200)
+        .all()
+    )
+    rows = upcoming + history
+    rows.sort(key=lambda q: q.scheduled_for, reverse=True)
+    return [q.to_dict() for q in rows]
+
+
 def admin_required(fn):
     @wraps(fn)
     @jwt_required()
@@ -350,13 +373,7 @@ def admin_marketing_overview():
             MarketingAutomationStep.step_order.asc()
         ).all()
     )
-    queue_items = (
-        MarketingAutomationQueue.query.order_by(
-            MarketingAutomationQueue.scheduled_for.desc()
-        )
-        .limit(200)
-        .all()
-    )
+    queue_items = _automation_queue_for_panel()
 
     leads_active = MarketingLead.query.filter_by(consent_marketing=True).count()
     leads_total = MarketingLead.query.count()
@@ -404,7 +421,7 @@ def admin_marketing_overview():
                     for c in campaigns
                 ],
                 "automation_steps": [s.to_dict(include_html=True) for s in steps],
-                "automation_queue": [q.to_dict() for q in queue_items],
+                "automation_queue": queue_items,
             }
         ),
         200,
@@ -1183,18 +1200,12 @@ def admin_get_automation():
             MarketingAutomationStep.step_order.asc()
         ).all()
     )
-    queue_items = (
-        MarketingAutomationQueue.query.order_by(
-            MarketingAutomationQueue.scheduled_for.desc()
-        )
-        .limit(250)
-        .all()
-    )
+    queue_items = _automation_queue_for_panel()
     return (
         jsonify(
             {
                 "steps": [s.to_dict(include_html=True) for s in steps],
-                "queue": [q.to_dict() for q in queue_items],
+                "queue": queue_items,
             }
         ),
         200,
@@ -1441,19 +1452,13 @@ def admin_manual_enqueue_lead():
     else:
         return jsonify({"error": "Indica un lead_id o enqueue_all=True."}), 400
 
-    queue_items = (
-        MarketingAutomationQueue.query.order_by(
-            MarketingAutomationQueue.scheduled_for.desc()
-        )
-        .limit(250)
-        .all()
-    )
+    queue_items = _automation_queue_for_panel()
     return (
         jsonify(
             {
                 "message": f"Se programaron {total_enqueued} correos en la secuencia automática.",
                 "enqueued_count": total_enqueued,
-                "queue": [q.to_dict() for q in queue_items],
+                "queue": queue_items,
             }
         ),
         200,

@@ -896,6 +896,27 @@ def process_pending_marketing_jobs() -> dict:
                 db.session.commit()
                 continue
 
+            # Protección: nunca mandar dos veces el correo del mismo día a la misma persona
+            already_sent = (
+                MarketingAutomationQueue.query.filter(
+                    MarketingAutomationQueue.email == item.email,
+                    MarketingAutomationQueue.delay_hours == item.delay_hours,
+                    MarketingAutomationQueue.status == "sent",
+                    MarketingAutomationQueue.id != item_id,
+                ).first()
+                is not None
+            )
+            if already_sent:
+                db.session.query(MarketingAutomationQueue).filter(
+                    MarketingAutomationQueue.id == item_id,
+                    MarketingAutomationQueue.status == "pending",
+                ).update(
+                    {"status": "cancelled", "error_message": "Duplicado: ya recibió el correo de este día."},
+                    synchronize_session=False,
+                )
+                db.session.commit()
+                continue
+
             if not _claim_row(MarketingAutomationQueue, item_id):
                 continue  # otro proceso ya lo está enviando
 
