@@ -147,6 +147,7 @@ def ensure_schema_columns_via_sqlalchemy() -> bool:
             ],
             "marketing_automation_queue": [
                 ("processing_started_at", "DATETIME NULL"),
+                ("sent_subject", "VARCHAR(255) NULL"),
             ],
             "marketing_automation_steps": [
                 ("is_default", "TINYINT(1) NOT NULL DEFAULT 0"),

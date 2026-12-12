@@ -931,7 +931,7 @@ def process_pending_marketing_jobs() -> dict:
                 preheader=step.preheader or "",
                 is_test=False,
             )
-            mark_automation_item_result(item_id, step.id, ok, log_msg)
+            mark_automation_item_result(item_id, step.id, ok, log_msg, subject=step.subject)
             if ok:
                 summary["automation_sent"] += 1
             else:
@@ -1051,16 +1051,21 @@ def process_pending_marketing_jobs() -> dict:
     return summary
 
 
-def mark_automation_item_result(item_id: int, step_id: int, ok: bool, log_msg: str) -> None:
+def mark_automation_item_result(
+    item_id: int, step_id: int, ok: bool, log_msg: str, subject: str | None = None
+) -> None:
     finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    values = {
+        "status": "sent" if ok else "failed",
+        "sent_at": finished_at if ok else None,
+        "error_message": None if ok else log_msg,
+    }
+    if ok and subject:
+        values["sent_subject"] = subject[:255]
     db.session.query(MarketingAutomationQueue).filter(
         MarketingAutomationQueue.id == item_id
     ).update(
-        {
-            "status": "sent" if ok else "failed",
-            "sent_at": finished_at if ok else None,
-            "error_message": None if ok else log_msg,
-        },
+        values,
         synchronize_session=False,
     )
     if ok:

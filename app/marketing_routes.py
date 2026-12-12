@@ -1421,6 +1421,92 @@ def admin_update_automation_step(step_id: int):
     )
 
 
+@marketing_bp.route("/admin/marketing/automation/queue", methods=["GET"])
+@admin_required
+def admin_list_automation_queue():
+    """
+    Tabla «Seguimiento» paginada y filtrada en el servidor.
+    Parámetros (todos opcionales):
+      page (1…), per_page (10–100, 25 por defecto)
+      q        texto en nombre o email
+      step_id  id del día del embudo
+      status   all | pending | sent | opened | unopened | failed | cancelled
+      sort     upcoming (próximos primero) | recent_sent | scheduled_desc |
+               scheduled_asc | name_asc
+    """
+    from sqlalchemy import case, or_
+
+    Q = MarketingAutomationQueue
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+    except ValueError:
+        page = 1
+    try:
+        per_page = min(100, max(10, int(request.args.get("per_page", 25))))
+    except ValueError:
+        per_page = 25
+
+    query = Q.query
+    q_text = (request.args.get("q") or "").strip().lower()
+    if q_text:
+        like = f"%{q_text}%"
+        query = query.filter(or_(db.func.lower(Q.email).like(like), db.func.lower(Q.name).like(like)))
+
+    step_id = request.args.get("step_id")
+    if step_id and str(step_id).isdigit():
+        query = query.filter(Q.step_id == int(step_id))
+
+    opened_cond = or_(Q.opened_at.isnot(None), Q.open_count > 0)
+    status = (request.args.get("status") or "all").strip()
+    if status == "pending":
+        query = query.filter(Q.status == "pending")
+    elif status == "sent":
+        query = query.filter(Q.status == "sent")
+    elif status == "opened":
+        query = query.filter(opened_cond)
+    elif status == "unopened":
+        query = query.filter(Q.status == "sent", ~opened_cond)
+    elif status == "failed":
+        query = query.filter(Q.status == "failed")
+    elif status == "cancelled":
+        query = query.filter(Q.status.in_(["cancelled", "skipped_unsubscribed"]))
+
+    sort = (request.args.get("sort") or "upcoming").strip()
+    is_pending = case((Q.status == "pending", 0), else_=1)
+    if sort == "recent_sent":
+        query = query.order_by(Q.sent_at.is_(None), Q.sent_at.desc(), Q.scheduled_for.desc())
+    elif sort == "scheduled_desc":
+        query = query.order_by(Q.scheduled_for.desc(), Q.id.desc())
+    elif sort == "scheduled_asc":
+        query = query.order_by(Q.scheduled_for.asc(), Q.id.asc())
+    elif sort == "name_asc":
+        query = query.order_by(db.func.lower(Q.name).asc(), Q.email.asc(), Q.scheduled_for.asc())
+    else:  # upcoming: primero lo pendiente (lo más cercano arriba), luego el historial
+        query = query.order_by(
+            is_pending.asc(),
+            case((Q.status == "pending", Q.scheduled_for), else_=None).asc(),
+            Q.scheduled_for.desc(),
+            Q.id.desc(),
+        )
+
+    total = query.order_by(None).count()
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    items = query.offset((page - 1) * per_page).limit(per_page).all()
+    return (
+        jsonify(
+            {
+                "items": [i.to_dict() for i in items],
+                "total": total,
+                "page": page,
+                "per_page": per_page,
+                "pages": pages,
+            }
+        ),
+        200,
+    )
+
+
 @marketing_bp.route(
     "/admin/marketing/automation/enqueue-lead", methods=["POST"]
 )
@@ -1511,7 +1597,7 @@ def admin_send_automation_queue_item_now(queue_id: int):
         preheader=step.preheader or "",
         is_test=False,
     )
-    mark_automation_item_result(item.id, step.id, ok, log_msg)
+    mark_automation_item_result(item.id, step.id, ok, log_msg, subject=step.subject)
     db.session.refresh(item)
 
     if ok:

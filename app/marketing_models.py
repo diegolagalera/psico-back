@@ -402,6 +402,8 @@ class MarketingAutomationQueue(db.Model):
     user_agent = db.Column(db.String(300), nullable=True, default="")
     error_message = db.Column(db.Text, nullable=True)
     api_base_url = db.Column(db.String(255), nullable=True, default="")
+    # Asunto con el que salió de verdad (si luego se edita el correo, el historial no cambia)
+    sent_subject = db.Column(db.String(255), nullable=True)
 
     created_at = db.Column(
         db.DateTime,
@@ -420,7 +422,12 @@ class MarketingAutomationQueue(db.Model):
             "id": self.id,
             "step_id": self.step_id,
             "step_title": self.step.title if self.step else f"{self.delay_hours}h",
-            "step_subject": self.step.subject if self.step else "",
+            "step_subject": (
+                self.sent_subject
+                if self.status == "sent" and self.sent_subject
+                else (self.step.subject if self.step else "")
+            ),
+            "sent_subject": self.sent_subject or "",
             "lead_id": self.lead_id,
             "email": self.email,
             "name": self.name or "",
